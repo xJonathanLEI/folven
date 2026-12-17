@@ -5,6 +5,7 @@ Keep Folven independent of consuming applications and deployment infrastructure.
 ## Architecture
 
 - Events own their stream and routing. Handlers receive the original transaction client through static fences and must supply explicit bound keys; never rewrite queries or inject predicates.
+- Event handlers must be deterministic: the same versioned event and prior owned state must yield identical state, results, emitted events and effect requests. Callers capture external observations and generated values in event inputs. Keep external I/O, clocks, randomness, ambient configuration and runtime bookkeeping out of transitions. Check for indirect inputs from ORM defaults, `@updatedAt`, sequences, database functions and triggers, including in examples and fixtures.
 - Stream ordering is established by the append-first journal constraint. State, history, outgoing events, and effect registrations commit atomically. External effects run outside transactions; completion retries must not repeat external work.
 - Independent ingress borrows caller-owned transactions. Stage errors must propagate; notification is permitted only after confirmed outer commit.
 - Bellows adapters are optional and isolated behind `folven/bellows`. Callers own clients, scheduling, and lifecycle. Stop admission and drain started work before closing resources.
