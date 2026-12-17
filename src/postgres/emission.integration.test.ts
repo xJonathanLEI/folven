@@ -1,7 +1,12 @@
 import { expect, vi } from "vitest";
 import { z } from "zod";
 import type { Prisma } from "../../tests/fixtures/generated/client.js";
-import { bounded, settle, test } from "../../tests/postgres.js";
+import {
+	bounded,
+	observeCommitRetry,
+	settle,
+	test,
+} from "../../tests/postgres.js";
 import {
 	createDefinitions,
 	defineEvent,
@@ -166,7 +171,11 @@ const rename = defineEvent({
 	name: "author.rename",
 	version: 1,
 	stream: author,
-	schema: z.strictObject({ id: z.string(), name: z.string() }),
+	schema: z.strictObject({
+		id: z.string(),
+		name: z.string(),
+		mode: z.enum(["accept", "throw", "schema"]).default("accept"),
+	}),
 	route: (payload) => ({ id: payload.id }),
 });
 const commentSchema = z.strictObject({
@@ -349,7 +358,6 @@ test.for(["throw", "schema", "flush", "commit"] as const)(
 				FOR EACH ROW EXECUTE FUNCTION "${database.journalSchema}".reject_output();
 			`);
 		}
-		let fail = true;
 		let savedEmitter: EventEmitter | undefined;
 		const handlerFailure = new Error("Synthetic handler failure");
 		const invoked = vi.fn();
@@ -363,12 +371,11 @@ test.for(["throw", "schema", "flush", "commit"] as const)(
 					data: { name: event.name },
 				});
 				emit(comment, input);
-				if (!fail) return;
-				if (failureKind === "throw") throw handlerFailure;
+				if (event.mode === "throw") throw handlerFailure;
 				// Deliberately swallow invalid emissions: finish must still refuse
 				// the entire transition, including the preceding valid output.
 				try {
-					if (failureKind === "schema") emit(comment, { ...input, body: "" });
+					if (event.mode === "schema") emit(comment, { ...input, body: "" });
 				} catch {
 					return;
 				}
@@ -383,7 +390,14 @@ test.for(["throw", "schema", "flush", "commit"] as const)(
 				handlers: [handler],
 			}),
 		});
-		const result = runtime.dispatch(rename, { id: "a", name: "Renamed" });
+		const command = { id: "a", name: "Renamed" };
+		const result = runtime.dispatch(rename, {
+			...command,
+			mode:
+				failureKind === "throw" || failureKind === "schema"
+					? failureKind
+					: "accept",
+		});
 		if (failureKind === "throw")
 			await expect(result).rejects.toBe(handlerFailure);
 		else if (failureKind === "flush")
@@ -416,8 +430,7 @@ test.for(["throw", "schema", "flush", "commit"] as const)(
 				`DROP TRIGGER reject_output ON "${database.journalSchema}".outgoing_event`,
 			);
 		}
-		fail = false;
-		await runtime.dispatch(rename, { id: "a", name: "Renamed" });
+		await runtime.dispatch(rename, command);
 		expect(
 			(
 				await database.admin.query(
@@ -435,7 +448,7 @@ test.for(["throw", "schema", "flush", "commit"] as const)(
 	},
 );
 
-test("a known commit abort discards the flushed batch and retries with fresh payload and collector", async ({
+test("a known commit abort retries with a fresh context and flushes the identical event batch", async ({
 	database,
 }) => {
 	const client = database.client("retry");
@@ -457,22 +470,21 @@ test("a known commit abort discards the flushed batch and retries with fresh pay
 		ON "${database.journalSchema}".outgoing_event DEFERRABLE INITIALLY DEFERRED
 		FOR EACH ROW EXECUTE FUNCTION "${database.journalSchema}".abort_once();
 	`);
-	const emitters: EventEmitter[] = [];
 	const handler = defineHandler({
 		event: rename,
 		handle: async ({ db, scope, event, emit }) => {
-			for (const previous of emitters)
-				expect(() => previous(comment, input)).toThrow(EmissionClosedError);
-			emitters.push(emit);
 			expect(event.name).toBe("Renamed");
 			await db.user.update({
 				where: scope.user.unique,
 				data: { age: { increment: 1 }, name: event.name },
 			});
-			emit(comment, { ...input, body: `Attempt ${emitters.length}` });
+			emit(comment, { ...input, body: event.name });
 			event.name = "Mutation must not survive retry";
 			return { value: () => 7n };
 		},
+	});
+	const retry = observeCommitRetry(handler, (emit) => {
+		expect(() => emit(comment, input)).toThrow(EmissionClosedError);
 	});
 	const runtime = createPostgresRuntime({
 		client,
@@ -480,7 +492,7 @@ test("a known commit abort discards the flushed batch and retries with fresh pay
 		registry: definitions.registry({
 			streams: [author, comments],
 			events: [rename, comment],
-			handlers: [handler],
+			handlers: [retry.handler],
 		}),
 	});
 	const queries: Array<{ query: string; params: string }> = [];
@@ -488,10 +500,7 @@ test("a known commit abort discards the flushed batch and retries with fresh pay
 	expect(
 		(await runtime.dispatch(rename, { id: "a", name: "Renamed" })).value(),
 	).toBe(7n);
-	expect(emitters).toHaveLength(2);
-	expect(emitters[0]).not.toBe(emitters[1]);
-	for (const emit of emitters)
-		expect(() => emit(comment, input)).toThrow(EmissionClosedError);
+	retry.verify();
 	expect(await client.user.findUnique({ where: { id: "a" } })).toMatchObject({
 		name: "Renamed",
 		age: 1,
@@ -506,14 +515,17 @@ test("a known commit abort discards the flushed batch and retries with fresh pay
 	expect(rows).toHaveLength(1);
 	expect(rows[0]).toMatchObject({
 		channel_sequence: "1",
-		payload: JSON.stringify({ ...input, body: "Attempt 2" }),
+		payload: JSON.stringify({ ...input, body: "Renamed" }),
 	});
 	const appends = queries.filter(({ query }) => query.includes('"event_log"'));
 	expect(appends).toHaveLength(2);
 	expect(appends[0]?.params).toBe(appends[1]?.params);
-	expect(
-		queries.filter(({ query }) => query.includes('"outgoing_event"')),
-	).toHaveLength(2);
+	const flushes = queries.filter(({ query }) =>
+		query.includes('"outgoing_event"'),
+	);
+	expect(flushes).toHaveLength(2);
+	expect(flushes[0]?.params).toContain(comment.name);
+	expect(flushes[0]?.params).toBe(flushes[1]?.params);
 	expect(
 		(
 			await database.admin.query(

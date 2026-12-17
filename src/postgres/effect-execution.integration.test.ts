@@ -4,6 +4,7 @@ import { z } from "zod";
 import type { Prisma } from "../../tests/fixtures/generated/client.js";
 import {
 	bounded,
+	observeCommitRetry,
 	settle,
 	test,
 	type provisionTestDatabase,
@@ -15,7 +16,6 @@ import {
 	defineEffectHandler,
 	defineHandler,
 	type EffectRequester,
-	type EventEmitter,
 } from "../index.js";
 import { createEffectStorage } from "./effect-storage.js";
 import {
@@ -43,7 +43,11 @@ const change = defineEvent({
 	name: "user.change",
 	version: 1,
 	stream: users,
-	schema: z.strictObject({ id: z.string(), name: z.string() }),
+	schema: z.strictObject({
+		id: z.string(),
+		name: z.string(),
+		mode: z.enum(["accept", "handler", "caught-request"]).default("accept"),
+	}),
 	route: ({ id }) => ({ id }),
 });
 const posts = definitions.stream({
@@ -291,27 +295,45 @@ test("real query logs measure zero empty flushes and one batched flush for every
 	const pub = await publications(database);
 	const queries: string[] = [];
 	client.$on("query", ({ query }) => queries.push(query));
+	const batch = defineEvent({
+		name: "user.batch",
+		version: 1,
+		stream: users,
+		schema: z.strictObject({
+			id: z.string(),
+			name: z.string(),
+			count: z.int().nonnegative(),
+			lane: z.enum(["events", "effects", "mixed"]),
+		}),
+		route: ({ id }) => ({ id }),
+	});
+	const handler = defineHandler({
+		event: batch,
+		handle({ emit, requestEffect, event }) {
+			for (let i = 0; i < event.count; i++) {
+				if (event.lane !== "effects")
+					emit(changed, { id: `p${i % 3}`, name: event.name });
+				if (event.lane !== "events")
+					requestEffect(index, { ...input, text: `${i}` });
+			}
+		},
+	});
+	const registry = definitions.registry({
+		streams: [users, posts],
+		events: [batch, changed],
+		effects: [index],
+		handlers: [handler],
+	});
 	let serial = 0;
 	for (const count of [0, 1, 10, 128]) {
-		for (const lane of ["events", "effects", "mixed"]) {
+		for (const lane of ["events", "effects", "mixed"] as const) {
 			for (const publishers of ["none", "delivery", "effect", "both"]) {
 				pub.delivery.prepare.mockClear();
 				pub.effect.prepare.mockClear();
-				const handler = defineHandler({
-					event: change,
-					handle({ emit, requestEffect, event }) {
-						for (let i = 0; i < count; i++) {
-							if (lane !== "effects")
-								emit(changed, { id: `p${i % 3}`, name: event.name });
-							if (lane !== "events")
-								requestEffect(index, { ...input, text: `${i}` });
-						}
-					},
-				});
 				const runtime = createPostgresRuntime({
 					client,
 					schema: database.journalSchema,
-					registry: definitions.registry({ ...metadata, handlers: [handler] }),
+					registry,
 					...(publishers === "delivery" || publishers === "both"
 						? { publication: pub.publication }
 						: {}),
@@ -321,7 +343,7 @@ test("real query logs measure zero empty flushes and one batched flush for every
 				});
 				queries.length = 0;
 				const id = `source-${serial++}`;
-				await runtime.dispatch(change, { id, name: "Batch" });
+				await runtime.dispatch(batch, { id, name: "Batch", count, lane });
 				// Transaction control and journal reservation are not output flushes.
 				expect(
 					queries.filter((sql) => sql.startsWith("WITH captured")),
@@ -376,7 +398,7 @@ test.for([
 			data: { id: "u1", email: "u1@example.test", name: "Original" },
 		});
 		const pub = await publications(database);
-		let fail = true;
+		let corruptResults = true;
 		let saved: EffectRequester | undefined;
 		if (failure === "commit") {
 			await database.admin
@@ -395,7 +417,8 @@ test.for([
 				client.$queryRawUnsafe(sql, ...values),
 			$transaction: (run, options) =>
 				client.$transaction(async (tx) => {
-					if (failure !== "registration-result" || !fail) return run(tx);
+					if (failure !== "registration-result" || !corruptResults)
+						return run(tx);
 					return run({
 						user: tx.user,
 						post: tx.post,
@@ -429,9 +452,9 @@ test.for([
 				});
 				emit(changed, { id: "post-1", name: event.name });
 				requestEffect(index, input);
-				if (fail && failure === "handler")
+				if (event.mode === "handler")
 					throw new Error("Synthetic handler failure");
-				if (fail && failure === "caught-request") {
+				if (event.mode === "caught-request") {
 					try {
 						requestEffect(index, { ...input, text: "" });
 					} catch {
@@ -448,7 +471,7 @@ test.for([
 					...fragment,
 					validate(rows, count) {
 						return fragment.validate(
-							fail && failure === "publication-result" ? [] : rows,
+							corruptResults && failure === "publication-result" ? [] : rows,
 							count,
 						);
 					},
@@ -462,14 +485,26 @@ test.for([
 			publication: pub.publication,
 			effectPublication,
 		});
-		const outcome = runtime.dispatch(change, command);
+		const outcome = runtime.dispatch(change, {
+			...command,
+			mode:
+				failure === "handler" || failure === "caught-request"
+					? failure
+					: "accept",
+		});
 		if (failure === "caught-request")
 			await expect(outcome).rejects.toBeInstanceOf(EffectRequestFailedError);
 		else if (failure === "registration-result")
 			await expect(outcome).rejects.toBeInstanceOf(EffectResultError);
 		else if (failure === "publication-result")
 			await expect(outcome).rejects.toBeInstanceOf(PublicationResultError);
-		else await expect(outcome).rejects.toThrow();
+		else if (failure === "handler")
+			await expect(outcome).rejects.toThrow("Synthetic handler failure");
+		else
+			await expect(outcome).rejects.toMatchObject({
+				name: "DriverAdapterError",
+				cause: { originalCode: "23514" },
+			});
 		await expectEmpty(database);
 		expect(await client.user.findUnique({ where: { id: "u1" } })).toMatchObject(
 			{ name: "Original" },
@@ -481,7 +516,7 @@ test.for([
 			await database.admin.query(
 				`DROP TRIGGER reject_effect ON "${database.journalSchema}".outstanding_effect`,
 			);
-		fail = false;
+		corruptResults = false;
 		await runtime.dispatch(change, command);
 		const stored = await createEffectStorage(
 			database.journalSchema,
@@ -499,7 +534,7 @@ test.for([
 	},
 );
 
-test("a real known commit abort closes both old collectors and retains only successful-attempt publications", async ({
+test("a known commit abort retries an identical mixed batch with fresh collectors and notifies only committed publications", async ({
 	database,
 }) => {
 	const client = database.client("retry");
@@ -515,41 +550,46 @@ test("a real known commit abort closes both old collectors and retains only succ
 			END IF; RETURN NEW; END; $$;
 		CREATE CONSTRAINT TRIGGER abort_once AFTER INSERT ON "${database.journalSchema}".outstanding_effect
 		DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION "${database.journalSchema}".abort_once()`);
-	const collectors: Array<{
-		emit: EventEmitter;
-		requestEffect: EffectRequester;
-	}> = [];
 	const handler = defineHandler({
 		event: change,
 		async handle({ db, scope, event, emit, requestEffect }) {
-			for (const old of collectors) {
-				expect(() => old.emit(changed, { id: "p1", name: "late" })).toThrow(
-					EmissionClosedError,
-				);
-				expect(() => old.requestEffect(index, input)).toThrow(
-					EffectRequestClosedError,
-				);
-			}
-			collectors.push({ emit, requestEffect });
 			await db.user.update({
 				where: scope.user.unique,
 				data: { age: { increment: 1 } },
 			});
 			expect(event.name).toBe("Changed");
-			emit(changed, { id: "p1", name: `Attempt ${collectors.length}` });
-			requestEffect(index, { ...input, text: `Attempt ${collectors.length}` });
+			emit(changed, { id: "p1", name: event.name });
+			requestEffect(index, { ...input, text: event.name });
 			event.name = "mutated";
 		},
+	});
+	const retry = observeCommitRetry(handler, (emit, requestEffect) => {
+		expect(() => emit(changed, { id: "p1", name: "late" })).toThrow(
+			EmissionClosedError,
+		);
+		expect(() => requestEffect(index, input)).toThrow(EffectRequestClosedError);
 	});
 	const runtime = createPostgresRuntime({
 		client,
 		schema: database.journalSchema,
-		registry: definitions.registry({ ...metadata, handlers: [handler] }),
+		registry: definitions.registry({ ...metadata, handlers: [retry.handler] }),
 		publication: pub.publication,
 		effectPublication: pub.effectPublication,
 	});
+	const appends: string[] = [];
+	const flushes: string[] = [];
+	client.$on("query", ({ query, params }) => {
+		if (query.includes('"event_log"')) appends.push(params);
+		if (query.startsWith("WITH captured")) flushes.push(params);
+	});
 	await runtime.dispatch(change, command);
-	expect(collectors).toHaveLength(2);
+	retry.verify();
+	expect(appends).toHaveLength(2);
+	expect(appends[0]).toBe(appends[1]);
+	expect(flushes).toHaveLength(2);
+	expect(flushes[0]).toContain(changed.name);
+	expect(flushes[0]).toContain(index.name);
+	expect(flushes[0]).toBe(flushes[1]);
 	expect(await client.user.findUnique({ where: { id: "u1" } })).toMatchObject({
 		age: 1,
 	});
@@ -559,12 +599,8 @@ test("a real known commit abort closes both old collectors and retains only succ
 	expect(effects).toHaveLength(1);
 	expect(effects[0]).toMatchObject({
 		reference: { effectSequence: "1" },
-		encodedInput: JSON.stringify({ ...input, text: "Attempt 2" }),
+		encodedInput: JSON.stringify({ ...input, text: command.name }),
 	});
-	expect(pub.delivery.prepare).toHaveBeenCalledTimes(2);
-	expect(pub.effect.prepare).toHaveBeenCalledTimes(2);
-	expect(pub.delivery.notify).toHaveBeenCalledOnce();
-	expect(pub.effect.notify).toHaveBeenCalledOnce();
 	const rows = z
 		.array(z.object({ id: z.string(), lane: z.enum(["delivery", "effect"]) }))
 		.parse(
@@ -575,9 +611,10 @@ test("a real known commit abort closes both old collectors and retains only succ
 			).rows,
 		);
 	for (const lane of ["delivery", "effect"] as const) {
-		expect(pub[lane].notify.mock.calls[0]?.[0]).toEqual(
-			rows.filter((row) => row.lane === lane).map((row) => row.id),
-		);
+		const ids = rows.filter((row) => row.lane === lane).map((row) => row.id);
+		expect(ids).toHaveLength(1);
+		expect(pub[lane].prepare).toHaveBeenCalledTimes(2);
+		expect(pub[lane].notify).toHaveBeenCalledExactlyOnceWith(ids);
 	}
 	expect(
 		(
@@ -585,7 +622,7 @@ test("a real known commit abort closes both old collectors and retains only succ
 				`SELECT payload FROM "${database.journalSchema}".outgoing_event`,
 			)
 		).rows,
-	).toEqual([{ payload: '{"id":"p1","name":"Attempt 2"}' }]);
+	).toEqual([{ payload: JSON.stringify({ id: "p1", name: command.name }) }]);
 });
 
 test("channel and independent ingestion collect effects only for admitted transitions", async ({

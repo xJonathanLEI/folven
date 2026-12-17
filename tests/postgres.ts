@@ -3,8 +3,16 @@ import { readFile } from "node:fs/promises";
 import { setTimeout as delay } from "node:timers/promises";
 import { PrismaPg } from "@prisma/adapter-pg";
 import pg from "pg";
-import { test as baseTest } from "vitest";
+import { expect, test as baseTest } from "vitest";
 import { z } from "zod";
+import {
+	defineHandler,
+	type EffectRequester,
+	type EventEmitter,
+	type EventPayload,
+	type EventRegistration,
+	type HandlerDefinition,
+} from "../src/index.js";
 import { postgresSchemaStatements } from "../src/postgres/admin.js";
 import { PrismaClient } from "./fixtures/generated/client.js";
 
@@ -215,6 +223,36 @@ export const test = baseTest.extend<{
 		}
 	},
 });
+
+/** Probe retired capabilities before the retry and after commit, outside the transition under test. */
+export function observeCommitRetry<Event extends EventRegistration, Result>(
+	handler: HandlerDefinition<Event, Result>,
+	assertClosed: (emit: EventEmitter, requestEffect: EffectRequester) => void,
+) {
+	const attempts: Array<{
+		db: unknown;
+		event: EventPayload<Event>;
+		emit: EventEmitter;
+		requestEffect: EffectRequester;
+	}> = [];
+	return {
+		handler: defineHandler({
+			event: handler.event,
+			handle(context) {
+				for (const old of attempts) assertClosed(old.emit, old.requestEffect);
+				attempts.push(context);
+				return handler.handle(context);
+			},
+		}),
+		verify() {
+			expect(attempts).toHaveLength(2);
+			for (const key of ["db", "event", "emit", "requestEffect"] as const)
+				expect(attempts[0]?.[key]).not.toBe(attempts[1]?.[key]);
+			for (const { emit, requestEffect } of attempts)
+				assertClosed(emit, requestEffect);
+		},
+	};
+}
 
 export async function bounded<Value>(promise: Promise<Value>): Promise<Value> {
 	const timeout = new AbortController();

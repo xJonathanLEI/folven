@@ -24,15 +24,23 @@ const draft = defineEvent({
 	name: "post.draft",
 	version: 1,
 	stream: author,
-	schema: z.strictObject({ id: z.string(), postId: z.string() }),
+	schema: z.strictObject({
+		id: z.string(),
+		postId: z.string(),
+		outcome: z.enum(["commit", "rollback"]).default("commit"),
+	}),
 	route: (payload) => ({ id: payload.id }),
 });
 const reserve = defineEvent({
 	name: "post.reserve",
 	version: 2,
 	stream: author,
-	schema: draft.schema,
-	route: draft.route,
+	schema: z.strictObject({
+		id: z.string(),
+		postId: z.string(),
+		outcome: z.enum(["commit", "rollback"]).default("commit"),
+	}),
+	route: (payload) => ({ id: payload.id }),
 });
 const comments = definitions.stream({
 	name: "comments",
@@ -93,8 +101,8 @@ test.for(["commit", "rollback"] as const)(
 				if (event.postId === "first") {
 					entered.resolve();
 					await release.promise;
-					if (outcome === "rollback") throw failure;
 				}
+				if (event.outcome === "rollback") throw failure;
 				return { status: "created" as const };
 			},
 		});
@@ -120,7 +128,9 @@ test.for(["commit", "rollback"] as const)(
 			id: "a",
 			postId: "second",
 		});
-		const first = settle(runtime.dispatch(draft, { id: "a", postId: "first" }));
+		const first = settle(
+			runtime.dispatch(draft, { id: "a", postId: "first", outcome }),
+		);
 		let second: ReturnType<typeof settle<unknown>> | undefined;
 		try {
 			await bounded(entered.promise);

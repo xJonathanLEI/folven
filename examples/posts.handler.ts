@@ -4,6 +4,7 @@ import {
 	indexPost,
 	publishPost,
 	readAuthor,
+	renameAndIndexPost,
 	renamePost,
 } from "./definitions.js";
 
@@ -27,9 +28,8 @@ export const publishPostHandler = defineHandler({
 	},
 });
 
-/** Alternative rename implementation for the effects producer registry. */
 export const renameAndIndexPostHandler = defineHandler({
-	event: renamePost,
+	event: renameAndIndexPost,
 	async handle({ event, db, scope, requestEffect }) {
 		const post = await db.post.update({
 			where: { ...scope.post.where, id: event.postId },

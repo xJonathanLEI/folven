@@ -35,23 +35,30 @@ const comment = definitions.stream({
 		},
 	},
 });
-const commentInput = z.strictObject({
-	postId: z.string(),
-	number: z.int(),
-	body: z.string(),
-});
 const publish = defineEvent({
 	name: "author.publish",
 	version: 1,
 	stream: author,
-	schema: z.strictObject({ id: z.string(), comments: z.array(commentInput) }),
+	schema: z.strictObject({
+		id: z.string(),
+		comments: z.array(
+			z.strictObject({ postId: z.string(), number: z.int(), body: z.string() }),
+		),
+		followUp: z.boolean().default(false),
+	}),
 	route: (event) => ({ id: event.id }),
 });
 const add = defineEvent({
 	name: "comment.add",
 	version: 1,
 	stream: comment,
-	schema: commentInput.extend({ authorId: z.string() }),
+	schema: z.strictObject({
+		postId: z.string(),
+		number: z.int(),
+		body: z.string(),
+		authorId: z.string(),
+		followUp: z.boolean(),
+	}),
 	route: ({ postId, number }) => ({ postId, number }),
 });
 const receipt = defineEvent({
@@ -80,7 +87,7 @@ const sourceRegistry = definitions.registry({
 					data: { name: "Published" },
 				});
 				for (const input of event.comments) {
-					emit(add, { ...input, authorId: event.id });
+					emit(add, { ...input, authorId: event.id, followUp: event.followUp });
 				}
 				return { published: event.comments.length };
 			},
@@ -96,49 +103,47 @@ const sourceRegistry = definitions.registry({
 	],
 });
 const blocked = new Error("Comment requires manual review");
-function destinationRegistry(followUp: boolean) {
-	return definitions.registry({
-		streams: [comment, author],
-		events: [add, receipt, review],
-		handlers: [
-			defineHandler({
-				event: add,
-				handle: async ({ db, scope, event, emit }) => {
-					if (event.body === "blocked") throw blocked;
-					const previous = await db.comment.findUnique({
-						where: scope.comment.unique,
-					});
-					await db.comment.upsert({
-						where: scope.comment.unique,
-						create: {
-							...scope.comment.fields,
-							body: event.body,
-							authorId: event.authorId,
-						},
-						update: { body: `${previous?.body ?? ""}|${event.body}` },
-					});
-					if (followUp) {
-						emit(receipt, { id: event.authorId, body: event.body });
-						emit(review, scope.comment.fields);
-					}
-					return { opaque: () => 1n };
-				},
-			}),
-			defineHandler({
-				event: review,
-				handle: async ({ db, scope }) => {
-					const previous = await db.comment.findUniqueOrThrow({
-						where: scope.comment.unique,
-					});
-					await db.comment.update({
-						where: scope.comment.unique,
-						data: { body: `${previous.body}|reviewed` },
-					});
-				},
-			}),
-		],
-	});
-}
+const destinationRegistry = definitions.registry({
+	streams: [comment, author],
+	events: [add, receipt, review],
+	handlers: [
+		defineHandler({
+			event: add,
+			handle: async ({ db, scope, event, emit }) => {
+				if (event.body === "blocked") throw blocked;
+				const previous = await db.comment.findUnique({
+					where: scope.comment.unique,
+				});
+				await db.comment.upsert({
+					where: scope.comment.unique,
+					create: {
+						...scope.comment.fields,
+						body: event.body,
+						authorId: event.authorId,
+					},
+					update: { body: `${previous?.body ?? ""}|${event.body}` },
+				});
+				if (event.followUp) {
+					emit(receipt, { id: event.authorId, body: event.body });
+					emit(review, scope.comment.fields);
+				}
+				return { opaque: () => 1n };
+			},
+		}),
+		defineHandler({
+			event: review,
+			handle: async ({ db, scope }) => {
+				const previous = await db.comment.findUniqueOrThrow({
+					where: scope.comment.unique,
+				});
+				await db.comment.update({
+					where: scope.comment.unique,
+					data: { body: `${previous.body}|reviewed` },
+				});
+			},
+		}),
+	],
+});
 
 async function seed(client: Prisma.TransactionClient) {
 	for (const id of ["a", "b"]) {
@@ -186,7 +191,7 @@ test("bounded delivery advances one output, isolates channels and safely compete
 		const destination = (client: typeof destinationClient) =>
 			createPostgresRuntime({
 				client,
-				registry: destinationRegistry(true),
+				registry: destinationRegistry,
 				schema: destinationDatabase.journalSchema,
 			});
 		const firstDestination = destination(destinationClient);
@@ -200,6 +205,7 @@ test("bounded delivery advances one output, isolates channels and safely compete
 		});
 		await source.dispatch(publish, {
 			id: "a",
+			followUp: true,
 			comments: [
 				{ postId: "p1", number: 1, body: "first" },
 				{ postId: "p1", number: 1, body: "second" },
@@ -328,7 +334,7 @@ test("bounded channel scans bypass blocked heads, restart for earlier work, and 
 		});
 		const destination = createPostgresRuntime({
 			client: destinationClient,
-			registry: destinationRegistry(false),
+			registry: destinationRegistry,
 			schema: destinationDatabase.journalSchema,
 		});
 		await source.dispatch(publish, {
@@ -373,6 +379,7 @@ test("bounded channel scans bypass blocked heads, restart for earlier work, and 
 					postId: "p2",
 					number: 1,
 					body: "second channel",
+					followUp: false,
 				}),
 			},
 			{ ...second, eventName: "comment.other" },
@@ -420,6 +427,7 @@ test("bounded channel scans bypass blocked heads, restart for earlier work, and 
 		const next = restarted.envelopes[2];
 		if (!next) throw new Error("Expected next channel head");
 		expect(await destination.ingest(next)).toEqual({ status: "processed" });
+		expect((await destination.outbox.readPending()).envelopes).toEqual([]);
 		await source.outbox.acknowledge(next);
 		await source.dispatch(publish, {
 			id: "a",
@@ -487,11 +495,12 @@ test("independent authorities recover lost responses and acknowledgments through
 			PostgresRawClient;
 		const destination = createPostgresRuntime({
 			client: host,
-			registry: destinationRegistry(true),
+			registry: destinationRegistry,
 			schema: destinationDatabase.journalSchema,
 		});
 		await source.dispatch(publish, {
 			id: "a",
+			followUp: true,
 			comments: [{ postId: "p1", number: 1, body: "Hello" }],
 		});
 		const outgoing = first(await source.outbox.readPending());
@@ -522,7 +531,7 @@ test("independent authorities recover lost responses and acknowledgments through
 		});
 		const resumedDestination = createPostgresRuntime({
 			client: resumedDestinationClient,
-			registry: destinationRegistry(true),
+			registry: destinationRegistry,
 			schema: destinationDatabase.journalSchema,
 		});
 		const retained = first(await resumedSource.outbox.readPending());

@@ -10,7 +10,7 @@ import {
 	definitions,
 	indexPost,
 	postIndexed,
-	renamePost,
+	renameAndIndexPost,
 } from "./definitions.js";
 import { renameAndIndexPostHandler } from "./posts.handler.js";
 
@@ -62,11 +62,11 @@ export function createIndexingExecutor(
 	return { store, runner: createEffectRunner({ registry, store }) };
 }
 
-// No external implementation is needed to dispatch renamePost and register work.
+// No external implementation is needed to dispatch renameAndIndexPost and register work.
 // Registry construction itself never runs either kind of handler.
 export const producerDefinitions = definitions.registry({
 	streams: [authorStream],
-	events: [renamePost, postIndexed],
+	events: [renameAndIndexPost, postIndexed],
 	handlers: [renameAndIndexPostHandler],
 	effects: [indexPost],
 });

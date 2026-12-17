@@ -69,6 +69,19 @@ export const renamePost = defineEvent({
 	}),
 });
 
+// Requesting indexing changes the transition, even though the inputs match.
+export const renameAndIndexPost = defineEvent({
+	name: "post.renameAndIndex",
+	version: 1,
+	stream: authorStream,
+	route: (event) => ({ authorId: event.authorId }),
+	schema: z.strictObject({
+		authorId: z.string().min(1),
+		postId: z.string().min(1),
+		title: z.string().trim().min(1),
+	}),
+});
+
 export const readAuthor = defineEvent({
 	name: "author.read",
 	version: 1,
@@ -95,5 +108,5 @@ export const readComment = defineEvent({
 	version: 1,
 	stream: commentStream,
 	route: (event) => ({ postId: event.postId, number: event.number }),
-	schema: addComment.schema.pick({ postId: true, number: true }),
+	schema: z.strictObject({ postId: z.string().min(1), number: z.int().safe() }),
 });

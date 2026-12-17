@@ -20,6 +20,7 @@ const rename = defineEvent({
 		id: z.string(),
 		expectedName: z.string(),
 		name: z.string(),
+		throwAfterUpdate: z.boolean().default(false),
 	}),
 	route: (payload) => ({ id: payload.id }),
 });
@@ -33,7 +34,6 @@ test("dispatch commits event and command state together, journals normal rejecti
 		data: { id: "u1", email: "author@example.test", name: "Original" },
 	});
 	const failure = new Error("Synthetic handler failure after mutation");
-	let shouldThrow = false;
 	const handler = defineHandler({
 		event: rename,
 		handle: async ({ db, scope, event }) => {
@@ -47,7 +47,7 @@ test("dispatch commits event and command state together, journals normal rejecti
 				data: { name: event.name },
 				select: { name: true },
 			});
-			if (shouldThrow) throw failure;
+			if (event.throwAfterUpdate) throw failure;
 			return { status: "renamed" as const, saved };
 		},
 	});
@@ -105,12 +105,12 @@ test("dispatch commits event and command state together, journals normal rejecti
 		JSON.stringify(input),
 		JSON.stringify(input),
 	]);
-	shouldThrow = true;
 	await expect(
 		runtime.dispatch(rename, {
 			...input,
 			expectedName: "Renamed",
 			name: "Rolled back",
+			throwAfterUpdate: true,
 		}),
 	).rejects.toBe(failure);
 	expect(
